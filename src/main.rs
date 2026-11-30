@@ -1,6 +1,3 @@
-extern crate regex;
-
-use regex::Regex;
 use std::io::{self, BufRead};
 use std::iter::Iterator;
 use std::process::{Command, Stdio};
@@ -31,20 +28,59 @@ fn main() {
 
     let mut xsum: f32 = 0.0;
     let mut ysum: f32 = 0.0;
-    let pattern = Regex::new(r"[\s]+|/|\(").unwrap();
 
     for line in io::BufReader::new(output).lines() {
         let line = line.unwrap();
         if line.contains("GESTURE_") {
-            // event10  GESTURE_SWIPE_UPDATE +3.769s	4  0.25/ 0.48 ( 0.95/ 1.85 unaccelerated)
-            let parts: Vec<&str> = pattern.split(&line).filter(|c| !c.is_empty()).collect();
-            let action = parts[1];
-            let finger = parts[3];
-            if finger != "3" && !action.starts_with("GESTURE_HOLD"){
+            // Older libinput:
+            //   event10  GESTURE_SWIPE_UPDATE +3.769s	4  0.25/ 0.48 ( 0.95/ 1.85 unaccelerated)
+            // Newer libinput adds a repeated-event counter after the action:
+            //   event8  GESTURE_SWIPE_UPDATE  2  +87.009s  3  0.70/ 0.35 ( 0.70/ 0.35 unaccelerated)
+            let tokens: Vec<&str> = line.split_whitespace().collect();
+            let action_idx = match tokens.iter().position(|t| t.starts_with("GESTURE_")) {
+                Some(idx) => idx,
+                None => {
+                    xdo_handler.mouse_up(1);
+                    continue;
+                }
+            };
+            let action = tokens[action_idx];
+
+            // Skip optional event counter (digits only), then the timestamp (+86.995s).
+            let mut idx = action_idx + 1;
+            if tokens.get(idx).map_or(false, |t| !t.is_empty() && t.chars().all(|c| c.is_ascii_digit())) {
+                idx += 1;
+            }
+            if tokens.get(idx).map_or(false, |t| t.starts_with('+')) {
+                idx += 1;
+            }
+
+            let finger = *tokens.get(idx).unwrap_or(&"");
+            if finger != "3" && !action.starts_with("GESTURE_HOLD") {
                 xdo_handler.mouse_up(1);
                 continue;
             }
-            let cancelled = parts.len() > 4 && parts[4] == "cancelled";
+            let cancelled = tokens[idx..].iter().any(|t| *t == "cancelled");
+
+            // Coordinates are printed with "%5.2f/%5.2f": positive values get a
+            // leading pad space ("0.70/ 0.35"), negative ones do not ("0.70/-0.35").
+            // So the delta may span one or two whitespace tokens; collect until the
+            // "(...)" unaccelerated section and split on '/'.
+            let mut coord_end = idx + 1;
+            while coord_end < tokens.len()
+                && !tokens[coord_end].starts_with('(')
+                && tokens[coord_end] != "cancelled"
+            {
+                coord_end += 1;
+            }
+            let coords = tokens[idx + 1..coord_end].join(" ");
+            let mut coords_split = coords.splitn(2, '/');
+            let x_val = coords_split
+                .next()
+                .and_then(|v| v.trim().parse::<f32>().ok());
+            let y_val = coords_split
+                .next()
+                .and_then(|v| v.trim().parse::<f32>().ok());
 
             match action {
                 "GESTURE_SWIPE_BEGIN" => {
@@ -53,8 +89,11 @@ fn main() {
                     xdo_handler.mouse_down(1);
                 }
                 "GESTURE_SWIPE_UPDATE" => {
-                    let x: f32 = parts[4].parse().unwrap();
-                    let y: f32 = parts[5].parse().unwrap();
+                    let x = match x_val {
+                        Some(v) => v,
+                        None => continue,
+                    };
+                    let y = y_val.unwrap_or(0.0);
                     xsum += x * acceleration;
                     ysum += y * acceleration;
                     if xsum.abs() > 1.0 || ysum.abs() > 1.0 {
